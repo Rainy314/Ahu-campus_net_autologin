@@ -1,6 +1,7 @@
 {
   "PortalIp": "REPLACE_WITH_CAMPUS_PORTAL_IPV4",
   "AccessControllerIp": "REPLACE_WITH_CAMPUS_CONTROLLER_IPV4",
-  "AuthPort": 801,
+  "AuthPort": 803,
+  "AuthProtocol": "EPortalV4",
   "CampusCidr": "REPLACE_WITH_ACTUAL_CAMPUS_IPV4_CIDR"
 }

@@ -66,6 +66,11 @@ function Get-CampusConfiguration([string]$Path = (Join-Path $PSScriptRoot 'campu
     if ($settings.AuthPort -lt 1 -or $settings.AuthPort -gt 65535) {
         Stop-CampusOperation 'AuthPort must be an integer from 1 to 65535.'
     }
+    $authProtocol = 'Legacy'
+    if ($settings.PSObject.Properties['AuthProtocol']) { $authProtocol = [string]$settings.AuthProtocol }
+    if ($authProtocol -notin @('Legacy', 'EPortalV4')) {
+        Stop-CampusOperation 'AuthProtocol must be Legacy or EPortalV4.'
+    }
     if ([string]$settings.CampusCidr -notmatch '^(?<address>[^/]+)/(?<prefix>[1-9]|[12][0-9]|3[0-2])$') {
         Stop-CampusOperation 'Set CampusCidr to the actual campus IPv4 network, with a prefix from 1 to 32.'
     }
@@ -83,6 +88,7 @@ function Get-CampusConfiguration([string]$Path = (Join-Path $PSScriptRoot 'campu
         PortalIp = [string]$settings.PortalIp
         AccessControllerIp = [string]$settings.AccessControllerIp
         AuthPort = [int]$settings.AuthPort
+        AuthProtocol = $authProtocol
         NetworkStart = $networkStart
         NetworkEnd = $networkStart + $blockSize - 1
     }
@@ -191,6 +197,11 @@ function Invoke-CampusHttp {
         return [pscustomobject]@{ Status = [int]$response.StatusCode; Body = $reader.ReadToEnd() }
     } catch {
         # Exception messages may include the request URL and the portal credentials.
+        $cause = $_.Exception.GetBaseException()
+        if ($cause -is [System.Net.WebException] -and $cause.Response -is [System.Net.HttpWebResponse]) {
+            $response = $cause.Response
+            Stop-CampusOperation ("The server returned HTTP {0}." -f [int]$response.StatusCode)
+        }
         Stop-CampusOperation 'HTTP request failed or timed out on the selected campus address.'
     } finally {
         if ($reader) { $reader.Dispose() }
@@ -211,7 +222,7 @@ function Test-CampusInternet([string]$SourceIp) {
     return $false
 }
 
-function ConvertFrom-CampusResponse([string]$Body) {
+function ConvertFrom-CampusResponse([string]$Body, [string]$ResultField = 'result') {
     $json = $Body.Trim()
     if ($json -match '(?s)^dr1003\s*\((?<json>.*)\)\s*;?\s*$') { $json = $Matches.json }
     try {
@@ -219,10 +230,18 @@ function ConvertFrom-CampusResponse([string]$Body) {
     } catch {
         Stop-CampusOperation 'The portal returned invalid JSON or JSONP.'
     }
-    if ($data -isnot [pscustomobject] -or $null -eq $data.result) {
-        Stop-CampusOperation 'The portal response has no result value.'
+    if ($data -isnot [pscustomobject] -or $null -eq $data.PSObject.Properties[$ResultField].Value) {
+        Stop-CampusOperation "The portal response has no $ResultField value."
     }
     return $data
+}
+
+function ConvertTo-CampusQuery($Fields) {
+    return ($Fields.GetEnumerator() | ForEach-Object { $_.Key + '=' + [uri]::EscapeDataString([string]$_.Value) }) -join '&'
+}
+
+function ConvertTo-CampusBase64([string]$Value) {
+    return [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($Value))
 }
 
 function New-CampusAuthUrl {
@@ -248,8 +267,101 @@ function New-CampusAuthUrl {
         jsVersion = '3.3.2'
         v = (Get-Random -Minimum 1000 -Maximum 99999)
     }
-    $query = ($fields.GetEnumerator() | ForEach-Object { $_.Key + '=' + [uri]::EscapeDataString([string]$_.Value) }) -join '&'
+    $query = ConvertTo-CampusQuery $fields
     return "http://$($Settings.PortalIp):$($Settings.AuthPort)/eportal/?$query"
+}
+
+function New-CampusV4AuthUrl {
+    param($Settings, [ValidateSet('login', 'logout')][string]$Action, [string]$SourceIp, $Page, [pscredential]$Credential)
+
+    $fields = [ordered]@{
+        callback = 'dr1003'
+        login_method = '1'
+        wlan_user_ip = $SourceIp
+        wlan_user_ipv6 = ''
+        wlan_user_mac = '000000000000'
+        wlan_vlan_id = '0'
+        wlan_ac_ip = ''
+        wlan_ac_name = ''
+        jsVersion = '4.5.2'
+        program_index = $Page.program_index
+        page_index = $Page.page_index
+    }
+    if ($Action -eq 'login') {
+        if (-not $Credential) { Stop-CampusOperation 'The portal login requires saved credentials.' }
+        $account = $Credential.UserName
+        $password = $Credential.GetNetworkCredential().Password
+        $fields.is_base64encode = '0'
+        if ([string]$Page.no_filter_accandpwd -eq '1') {
+            $account = ConvertTo-CampusBase64 $account
+            $password = ConvertTo-CampusBase64 $password
+            $fields.is_base64encode = '1'
+        }
+        $fields.user_account = $account
+        $fields.user_password = $password
+        $fields.authex_enable = ''
+        $fields.uuid = ''
+        $fields.terminal_type = '1'
+        $fields.user_agent = 'Mozilla/5.0'
+        $fields.enable_r3 = [int]$Page.enable_r3
+        $fields.mac_type = '0'
+        $fields.rcn = ''
+        $fields.operate = 'portal_login'
+    } else {
+        # The browser sends placeholders here. The controller logs out the current client address.
+        $fields.user_account = 'drcom'
+        $fields.user_password = '123'
+        $fields.ac_logout = [int]$Page.ac_logout
+        $fields.register_mode = [int]$Page.register_mode
+    }
+
+    # AHU's public portal script uses the XOR of the bytes of its protocol key.
+    $key = 0
+    foreach ($byte in [Text.Encoding]::ASCII.GetBytes('drcom')) { $key = $key -bxor $byte }
+    $wireFields = [ordered]@{}
+    foreach ($field in $fields.GetEnumerator()) {
+        $encoded = [Text.StringBuilder]::new()
+        foreach ($byte in [Text.Encoding]::UTF8.GetBytes([string]$field.Value)) {
+            $null = $encoded.Append(($byte -bxor $key).ToString('x2'))
+        }
+        $wireFields[$field.Key] = $encoded.ToString()
+    }
+    $wireFields.encrypt = '1'
+    $wireFields.v = Get-Random -Minimum 500 -Maximum 10500
+    $wireFields.lang = 'zh'
+    $query = ConvertTo-CampusQuery $wireFields
+    return "http://$($Settings.PortalIp):$($Settings.AuthPort)/eportal/portal/${Action}?$query"
+}
+
+function Get-CampusV4Page($Settings, [string]$SourceIp, [System.Net.CookieContainer]$Cookies, [string]$PortalHome) {
+    $fields = [ordered]@{
+        callback = 'dr1003'
+        program_index = ''
+        wlan_vlan_id = '0'
+        wlan_user_ip = ConvertTo-CampusBase64 $SourceIp
+        wlan_user_ipv6 = ''
+        wlan_user_ssid = ''
+        wlan_user_areaid = ''
+        wlan_ac_ip = ''
+        wlan_ap_mac = '000000000000'
+        gw_id = '000000000000'
+        jsVersion = '4.X'
+        v = Get-Random -Minimum 500 -Maximum 10500
+        lang = 'zh'
+    }
+    $query = ConvertTo-CampusQuery $fields
+    $url = "http://$($Settings.PortalIp):$($Settings.AuthPort)/eportal/portal/page/loadConfig?$query"
+    $response = Invoke-CampusHttp -Uri $url -SourceIp $SourceIp -Cookies $Cookies -Referer $PortalHome
+    if ($response.Status -ne 200) { Stop-CampusOperation 'The portal page configuration request did not return HTTP 200.' }
+    $result = ConvertFrom-CampusResponse $response.Body 'code'
+    $page = $result.data
+    if ($result.code -ne 1 -or [string]$page.login_method -ne '1' -or -not $page.program_index -or -not $page.page_index) {
+        Stop-CampusOperation 'The portal did not provide a supported login configuration.'
+    }
+    if ([string]$page.enable_slide_verify -eq '1' -or [string]$page.enable_login_verify -eq '1') {
+        Stop-CampusOperation 'The campus portal requires interactive verification. Open the official login page.'
+    }
+    return $page
 }
 
 function Invoke-CampusAuth {
@@ -260,12 +372,19 @@ function Invoke-CampusAuth {
     $session = Invoke-CampusHttp -Uri $portalHome -SourceIp $Campus.IPAddress -Cookies $cookies -Referer $portalHome
     if ($session.Status -ne 200) { Stop-CampusOperation 'The portal session request did not return HTTP 200.' }
 
+    if ($Settings.AuthProtocol -eq 'EPortalV4') {
+        $page = Get-CampusV4Page $Settings $Campus.IPAddress $cookies $portalHome
+    }
     $current = Get-CampusInterface $Settings
     if ($current.IPAddress -ne $Campus.IPAddress) {
         Stop-CampusOperation 'The campus source IPv4 address changed during portal setup.'
     }
     Assert-CampusNetwork $current $Binding
-    $url = New-CampusAuthUrl -Settings $Settings -Action $Action -SourceIp $current.IPAddress -Credential $Credential
+    if ($Settings.AuthProtocol -eq 'EPortalV4') {
+        $url = New-CampusV4AuthUrl -Settings $Settings -Action $Action -SourceIp $current.IPAddress -Page $page -Credential $Credential
+    } else {
+        $url = New-CampusAuthUrl -Settings $Settings -Action $Action -SourceIp $current.IPAddress -Credential $Credential
+    }
     $response = Invoke-CampusHttp -Uri $url -SourceIp $current.IPAddress -Cookies $cookies -Referer $portalHome
     if ($response.Status -ne 200) { Stop-CampusOperation 'The portal authentication request did not return HTTP 200.' }
     return ConvertFrom-CampusResponse $response.Body
@@ -296,18 +415,31 @@ function Invoke-CampusLogin([int]$MaxAttempts, [int]$RetrySeconds, [switch]$Forc
         try {
             $campus = Get-CampusInterface $settings
             Assert-CampusNetwork $campus $binding
-            if (-not $ForceLogin -and (Test-CampusInternet $campus.IPAddress)) {
+            if (-not $ForceLogin -and $settings.AuthProtocol -eq 'Legacy' -and (Test-CampusInternet $campus.IPAddress)) {
                 Write-CampusLog '[OK] Internet is already available from the campus address.'
                 return 0
             }
             if (-not $credential) { $credential = Get-CampusCredential }
             $result = Invoke-CampusAuth -Settings $settings -Campus $campus -Binding $binding -Action login -Credential $credential
+            $accepted = [string]$result.result -in @('1', 'ok')
+            # ePortal reports "terminal IP is already online" separately from a successful new login.
+            $alreadyOnline = $settings.AuthProtocol -eq 'EPortalV4' -and [string]$result.ret_code -eq '2' -and
+                [string]$result.msg -match '^\u7ec8\u7aefIP\u5df2\u5728\u7ebf[\uFF01!\u3002]?$'
+            if ($alreadyOnline) { $accepted = $true }
+            if (-not $accepted -and $settings.AuthProtocol -eq 'EPortalV4') {
+                Write-CampusLog '[FAIL] The campus portal rejected login.'
+                return 1
+            }
             Start-Sleep -Seconds 2
             if (Test-CampusInternet $campus.IPAddress) {
-                Write-CampusLog '[OK] Internet access from the campus address verified.'
+                if ($alreadyOnline) {
+                    Write-CampusLog '[OK] The portal reports that this campus address is already online. Internet access verified.'
+                } else {
+                    Write-CampusLog '[OK] Internet access from the campus address verified.'
+                }
                 return 0
             }
-            if ([string]$result.result -ne '1') {
+            if (-not $accepted) {
                 Write-CampusLog '[FAIL] The portal rejected login and the campus Internet probe failed.'
                 return 1
             }
@@ -327,10 +459,12 @@ function Invoke-CampusLogout {
         $binding = Get-CampusNetworkBinding
         $campus = Get-CampusInterface $settings
         $result = Invoke-CampusAuth -Settings $settings -Campus $campus -Binding $binding -Action logout
-        if ([string]$result.result -ne '1') { Stop-CampusOperation 'The portal rejected logout.' }
+        if ([string]$result.result -notin @('1', 'ok')) { Stop-CampusOperation 'The portal rejected logout.' }
         Start-Sleep -Seconds 2
-        if (Test-CampusInternet $campus.IPAddress) { Stop-CampusOperation 'The campus Internet probe still succeeds after logout.' }
-        Write-CampusLog '[OK] The portal confirmed logout and the campus Internet probes did not succeed.'
+        if ($settings.AuthProtocol -eq 'Legacy' -and (Test-CampusInternet $campus.IPAddress)) {
+            Stop-CampusOperation 'The campus Internet probe still succeeds after logout.'
+        }
+        Write-CampusLog '[OK] The portal confirmed logout.'
         return 0
     } catch {
         Write-CampusLog "[FAIL] Logout could not be verified: $(Get-CampusFailureReason $_)"

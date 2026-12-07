@@ -37,7 +37,13 @@ try {
     $testSettings | ConvertTo-Json | Set-Content -LiteralPath $configPath -Encoding UTF8
     $settings = Get-CampusConfiguration $configPath
     Assert-True ($settings.AuthPort -eq 801) 'AuthPort was not loaded.'
+    Assert-True ($settings.AuthProtocol -eq 'Legacy') 'Existing configuration lost its authentication protocol.'
     Assert-True ($settings.NetworkEnd - $settings.NetworkStart -eq 255) 'Incorrect IPv4 subnet calculation.'
+    $testSettings.AuthProtocol = 'EPortalV4'
+    $testSettings.AuthPort = 803
+    $testSettings | ConvertTo-Json | Set-Content -LiteralPath $configPath -Encoding UTF8
+    $v4Settings = Get-CampusConfiguration $configPath
+    Assert-True ($v4Settings.AuthProtocol -eq 'EPortalV4') 'ePortal 4 configuration was not loaded.'
     $testSettings.CampusCidr = '192.0.2.23/24'
     $testSettings | ConvertTo-Json | Set-Content -LiteralPath $configPath -Encoding UTF8
     Assert-CampusError { Get-CampusConfiguration $configPath } '*start at the network address*'
@@ -59,6 +65,21 @@ Assert-True ((ConvertFrom-CampusResponse '{"result":1}').result -eq 1) 'Could no
 Assert-True ((ConvertFrom-CampusResponse "dr1003(`n{""result"":0}`n);").result -eq 0) 'Could not parse multi-line JSONP.'
 Assert-CampusError { ConvertFrom-CampusResponse 'other({"result":1})' } '*invalid JSON or JSONP*'
 Assert-CampusError { ConvertFrom-CampusResponse '{"message":"missing"}' } '*no result value*'
+
+$portalPage = [pscustomobject]@{
+    program_index = 'sample-program'; page_index = 'sample-page'; no_filter_accandpwd = '1'
+    enable_r3 = 0; ac_logout = '1'; register_mode = '1'
+}
+$v4Url = New-CampusV4AuthUrl -Settings $v4Settings -Action login -SourceIp '192.0.2.7' -Page $portalPage -Credential $sampleCredential
+Assert-True ($v4Url -like 'http://192.0.2.5:803/eportal/portal/login?callback=130546474744&*') 'Incorrect ePortal 4 login endpoint or callback.'
+Assert-True ($v4Url -match 'user_account=1445310314300f1b3c451b1c2630391f14193d072d2f3e4a&') 'ePortal 4 account was not encoded like the browser.'
+Assert-True ($v4Url -match 'user_password=2d302103150e2e1027234f4a&') 'ePortal 4 password was not encoded like the browser.'
+Assert-True ($v4Url -match 'wlan_user_ip=464e45594759455940&' -and
+    $v4Url -match 'program_index=04161a071b125a0705181005161a&' -and
+    $v4Url -match 'page_index=04161a071b125a07161012&' -and $v4Url -match '&encrypt=1&') 'Missing ePortal 4 request parameters.'
+$v4Logout = New-CampusV4AuthUrl -Settings $v4Settings -Action logout -SourceIp '192.0.2.7' -Page $portalPage
+Assert-True ($v4Logout -like 'http://192.0.2.5:803/eportal/portal/logout?*' -and
+    $v4Logout -match 'user_password=464544&' -and $v4Logout -match 'ac_logout=46&register_mode=46&') 'The ePortal 4 logout should use the placeholder and settings from the portal.'
 
 $testBinding = [pscustomobject]@{
     AdapterId = [guid]'11111111-1111-4111-8111-111111111111'
@@ -105,8 +126,8 @@ Assert-CampusError { Get-CampusNetworkBinding $bindingPath } '*No local network 
 }
 
 & {
-    $flow = @{ Probe = $true; AuthCalls = 0; CredentialCalls = 0; PortalResult = 1; NetworkId = $testBinding.NetworkId }
-    function Get-CampusConfiguration { return $settings }
+    $flow = @{ Settings = $settings; Probe = $true; AuthCalls = 0; CredentialCalls = 0; PortalResult = 1; NetworkId = $testBinding.NetworkId }
+    function Get-CampusConfiguration { return $flow.Settings }
     function Get-CampusNetworkBinding { return $testBinding }
     function Get-CampusInterface { return [pscustomobject]@{ IPAddress = '192.0.2.10'; AdapterId = $testBinding.AdapterId } }
     function Get-CampusNetworkProfile($AdapterId) { return [pscustomobject]@{ NetworkId = $flow.NetworkId; Name = 'Same network name' } }
@@ -120,7 +141,7 @@ Assert-CampusError { Get-CampusNetworkBinding $bindingPath } '*No local network 
         Assert-True ($Binding.NetworkId -eq $testBinding.NetworkId) 'Authentication did not receive the local binding.'
         Assert-True (($Action -eq 'login') -eq ($null -ne $Credential)) 'Unexpected credential handling.'
         $flow.AuthCalls++
-        return [pscustomobject]@{ result = $flow.PortalResult }
+        return [pscustomobject]@{ result = $flow.PortalResult; ret_code = $flow.PortalCode; msg = $flow.PortalMessage }
     }
     function Start-Sleep($Seconds) {}
     function Write-CampusLog($Message) {}
@@ -138,6 +159,15 @@ Assert-CampusError { Get-CampusNetworkBinding $bindingPath } '*No local network 
     Assert-True ((Invoke-CampusLogout) -eq 0) 'Confirmed logout failed.'
     $flow.Probe = $true
     Assert-True ((Invoke-CampusLogout) -eq 1) 'Logout succeeded while the bound connection could reach the Internet.'
+
+    $flow.Settings = $v4Settings
+    $flow.PortalResult = 0
+    $flow.PortalCode = 2
+    $flow.PortalMessage = [regex]::Unescape('\u7ec8\u7aefIP\u5df2\u5728\u7ebf\uFF01')
+    $calls = $flow.AuthCalls
+    Assert-True ((Invoke-CampusLogin 1 1) -eq 0 -and $flow.AuthCalls -eq ($calls + 1)) 'ePortal 4 did not verify the campus session itself.'
+    $flow.PortalMessage = 'Login rejected'
+    Assert-True ((Invoke-CampusLogin 1 1) -eq 1) 'Internet access masked an ePortal 4 login rejection.'
 }
 
 & {
