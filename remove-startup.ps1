@@ -2,6 +2,11 @@
 #Requires -PSEdition Desktop
 
 $ErrorActionPreference = 'Stop'
+$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$name = "AHU-Campus-Return-$sid"
+if (Get-ScheduledTask -TaskName $name -TaskPath '\' -ErrorAction SilentlyContinue) {
+    Unregister-ScheduledTask -TaskName $name -TaskPath '\' -Confirm:$false
+}
 $startup = [Environment]::GetFolderPath('Startup')
 if (-not $startup) {
     Write-Host '[OK] No auto-login startup launcher is installed.'

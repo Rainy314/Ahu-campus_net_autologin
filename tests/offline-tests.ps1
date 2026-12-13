@@ -81,6 +81,49 @@ $v4Logout = New-CampusV4AuthUrl -Settings $v4Settings -Action logout -SourceIp '
 Assert-True ($v4Logout -like 'http://192.0.2.5:803/eportal/portal/logout?*' -and
     $v4Logout -match 'user_password=464544&' -and $v4Logout -match 'ac_logout=46&register_mode=46&') 'The ePortal 4 logout should use the placeholder and settings from the portal.'
 
+& {
+    # Independent inverse of the browser wire format. Keep generated values out of assertion messages.
+    function Read-TestField($Query, $Name) {
+        $hex = $Query[$Name]
+        $bytes = for ($i = 0; $i -lt $hex.Length; $i += 2) {
+            [Convert]::ToByte($hex.Substring($i, 2), 16) -bxor 119
+        }
+        return [Text.Encoding]::UTF8.GetString([byte[]]$bytes)
+    }
+    Add-Type -AssemblyName System.Web
+    $random = [Random]::new(314)
+    $alphabet = 'abcXYZ1234%&+ =?@#/' + [char]0x4e2d + [char]0x6587
+    foreach ($case in 1..64) {
+        $value = -join (1..$random.Next(1,40) | ForEach-Object { $alphabet[$random.Next($alphabet.Length)] })
+        $id = 'sample' + $value + '@example'
+        $secret = ConvertTo-SecureString $value -AsPlainText -Force
+        $cred = [pscredential]::new($id, $secret)
+        $ip = '192.0.2.' + $random.Next(1,255)
+        $legacy = [uri](New-CampusAuthUrl $settings login $ip $cred)
+        $plain = [Web.HttpUtility]::ParseQueryString($legacy.Query)
+        Assert-True ($plain['user_account'] -ceq $id -and $plain['user_password'] -ceq $value) "Legacy round trip $case"
+        foreach ($mode in '0','1') {
+            $portalPage.no_filter_accandpwd = $mode
+            $uri = [uri](New-CampusV4AuthUrl $v4Settings login $ip $portalPage $cred)
+            $query = [Web.HttpUtility]::ParseQueryString($uri.Query)
+            Assert-True ($uri.Host -eq $v4Settings.PortalIp -and $uri.Port -eq $v4Settings.AuthPort -and
+                (Read-TestField $query 'wlan_user_ip') -eq $ip) "Endpoint invariant $case"
+            foreach ($name in 'user_account','user_password') {
+                $decoded = Read-TestField $query $name
+                if ($mode -eq '1') { $decoded = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($decoded)) }
+                $expected = if ($name -eq 'user_account') { $id } else { $value }
+                Assert-True ($decoded -ceq $expected) "ePortal 4 field round trip $case"
+            }
+            $logout = [uri](New-CampusV4AuthUrl $v4Settings logout $ip $portalPage $cred)
+            $params = [Web.HttpUtility]::ParseQueryString($logout.Query)
+            Assert-True ($params['user_account'] -ceq '130514181a' -and $params['user_password'] -ceq '464544') "Logout isolation $case"
+        }
+    }
+    try { throw 'DO_NOT_LOG_TEST_SECRET' } catch {
+        Assert-True ((Get-CampusFailureReason $_) -notlike '*DO_NOT_LOG*') 'Exception details leaked into the log.'
+    }
+}
+
 $testBinding = [pscustomobject]@{
     AdapterId = [guid]'11111111-1111-4111-8111-111111111111'
     NetworkId = [guid]'22222222-2222-4222-8222-222222222222'
@@ -103,25 +146,35 @@ try {
 Assert-CampusError { Get-CampusNetworkBinding $bindingPath } '*No local network binding*'
 
 & {
-    function Get-NetAdapter($ErrorAction, [switch]$Physical) {
-        if (-not $Physical) { throw 'Expected a physical adapter query.' }
-        [pscustomobject]@{ InterfaceIndex = 10; Status = 'Up'; InterfaceGuid = $testBinding.AdapterId; Name = 'Test adapter' }
-        [pscustomobject]@{ InterfaceIndex = 20; Status = 'Down'; InterfaceGuid = $otherAdapterId; Name = 'Test adapter 2' }
-        [pscustomobject]@{ InterfaceIndex = 30; Status = 'Up'; InterfaceGuid = $otherAdapterId; Name = 'Test adapter 3' }
+    $selection = @{ Second = $false; State = 4; Skip = $false; Address = '192.0.2.10'; Index = 10 }
+    function Get-CimInstance($Namespace, $ClassName, $Filter, $ErrorAction) {
+        Assert-True ($ClassName -eq 'MSFT_NetAdapter' -and $Filter -match 'HardwareInterface=TRUE' -and
+            $Filter -match 'Virtual=FALSE' -and $Filter -match 'InterfaceOperationalStatus=1') 'Adapter filter must reject TUN and disconnected hardware.'
+        [pscustomobject]@{ InterfaceIndex = 10; InterfaceGuid = $testBinding.AdapterId; Name = 'Test adapter' }
+        [pscustomobject]@{ InterfaceIndex = 30; InterfaceGuid = $otherAdapterId; Name = 'Other adapter' }
     }
-    function Get-NetIPAddress($InterfaceIndex, $AddressFamily, $ErrorAction) {
-        [pscustomobject]@{ IPAddress = '192.0.2.7'; AddressState = 'Deprecated' }
-        [pscustomobject]@{ IPAddress = "192.0.2.$InterfaceIndex"; AddressState = 'Preferred' }
-    }
-    function Find-NetRoute($RemoteIPAddress, $InterfaceIndex, $ErrorAction) {
-        if ($InterfaceIndex -eq 10) { [pscustomobject]@{ IPAddress = '192.0.2.10' } }
+    function Invoke-CimMethod($Namespace, $ClassName, $MethodName, $Arguments, $ErrorAction) {
+        Assert-True ($MethodName -eq 'Find' -and $Arguments.RemoteIPAddress -eq $settings.PortalIp) 'Wrong portal route lookup.'
+        if ($Arguments.InterfaceIndex -eq 30 -and -not $selection.Second) { return }
+        $address = [pscustomobject]@{
+            InterfaceIndex = $Arguments.InterfaceIndex; AddressFamily = 2; IPAddress = $selection.Address
+            AddressState = $selection.State; SkipAsSource = $selection.Skip
+        }
+        if ($Arguments.InterfaceIndex -eq 10) { $address.InterfaceIndex = $selection.Index }
+        return [pscustomobject]@{ ReturnValue = 0; CmdletOutput = @($address, [pscustomobject]@{ DestinationPrefix = '0.0.0.0/0' }) }
     }
     $campus = Get-CampusInterface $settings
     Assert-True ($campus.IPAddress -eq '192.0.2.10' -and $campus.AdapterId -eq $testBinding.AdapterId) 'Incorrect adapter selected.'
-
-    function Find-NetRoute($RemoteIPAddress, $InterfaceIndex, $ErrorAction) {
-        [pscustomobject]@{ IPAddress = "192.0.2.$InterfaceIndex" }
+    foreach ($key in 'State','Skip','Address','Index') {
+        $original = $selection[$key]
+        $bad = @{ State = @(0,1,2,3); Skip = @($true); Address = @('198.18.0.1','10.1.2.3','169.254.1.5','192.0.3.1'); Index = @(14,52) }
+        foreach ($value in $bad[$key]) {
+            $selection[$key] = $value
+            Assert-CampusError { Get-CampusInterface $settings } '*No active physical*'
+        }
+        $selection[$key] = $original
     }
+    $selection.Second = $true
     Assert-CampusError { Get-CampusInterface $settings } '*Multiple physical campus adapters*'
 }
 
@@ -131,9 +184,11 @@ Assert-CampusError { Get-CampusNetworkBinding $bindingPath } '*No local network 
     function Get-CampusNetworkBinding { return $testBinding }
     function Get-CampusInterface { return [pscustomobject]@{ IPAddress = '192.0.2.10'; AdapterId = $testBinding.AdapterId } }
     function Get-CampusNetworkProfile($AdapterId) { return [pscustomobject]@{ NetworkId = $flow.NetworkId; Name = 'Same network name' } }
-    function Test-CampusInternet($SourceIp) {
+    function Get-CampusConnectivity($SourceIp) {
         Assert-True ($SourceIp -eq '192.0.2.10') 'Probe did not use the chosen source address.'
-        return $flow.Probe
+        if ($flow.State) { return $flow.State }
+        if ($flow.Probe) { return 'Online' }
+        return 'Captive'
     }
     function Get-CampusCredential { $flow.CredentialCalls++; return $sampleCredential }
     function Invoke-CampusAuth($Settings, $Action, $Campus, $Binding, $Credential) {
@@ -143,7 +198,7 @@ Assert-CampusError { Get-CampusNetworkBinding $bindingPath } '*No local network 
         $flow.AuthCalls++
         return [pscustomobject]@{ result = $flow.PortalResult; ret_code = $flow.PortalCode; msg = $flow.PortalMessage }
     }
-    function Start-Sleep($Seconds) {}
+    function Start-Sleep($Seconds, $Milliseconds) {}
     function Write-CampusLog($Message) {}
 
     $flow.NetworkId = $otherNetworkId
@@ -168,6 +223,37 @@ Assert-CampusError { Get-CampusNetworkBinding $bindingPath } '*No local network 
     Assert-True ((Invoke-CampusLogin 1 1) -eq 0 -and $flow.AuthCalls -eq ($calls + 1)) 'ePortal 4 did not verify the campus session itself.'
     $flow.PortalMessage = 'Login rejected'
     Assert-True ((Invoke-CampusLogin 1 1) -eq 1) 'Internet access masked an ePortal 4 login rejection.'
+    # Exhaustive bounded model: protocol x response x probe. A missing reply proves nothing.
+    $flow.PortalCode = 0
+    foreach ($config in $settings,$v4Settings) {
+        $flow.Settings = $config
+        foreach ($reply in 0,1,'ok','error') {
+            $flow.PortalResult = $reply
+            $accepted = [string]$reply -in '1','ok'
+            foreach ($state in 'Online','Captive','Unknown') {
+                $flow.State = $state
+                $success = (Invoke-CampusLogout) -eq 0
+                Assert-True ($success -eq ($accepted -and $state -eq 'Captive')) "Logout invariant failed for $reply / $state"
+                $success = (Invoke-CampusLogin 1 1 -ForceLogin) -eq 0
+                $allowed = $state -eq 'Online' -and ($accepted -or $config.AuthProtocol -eq 'Legacy')
+                Assert-True ($success -eq $allowed) "Login invariant failed for $reply / $state"
+            }
+        }
+    }
+    $flow.PortalResult = 1
+    $flow.State = 'Unknown'
+    $before = $flow.AuthCalls
+    Assert-True ((Invoke-CampusLogin 3 1) -eq 1 -and $flow.AuthCalls -eq $before + 1) 'A slow probe caused duplicate credential submissions.'
+    $flow.State = 'Online'
+    $flow.PortalResult = 1
+    $change = @{ Count = 0 }
+    function Get-CampusInterface {
+        $change.Count++
+        $ip = if ($change.Count -eq 1) { '192.0.2.10' } else { '192.0.2.20' }
+        return [pscustomobject]@{ IPAddress = $ip; AdapterId = $testBinding.AdapterId }
+    }
+    Assert-True ((Invoke-CampusLogin 1 1) -eq 1) 'A changed campus IP was incorrectly reported as an authenticated connection.'
+
 }
 
 & {
@@ -187,6 +273,47 @@ Assert-CampusError { Get-CampusNetworkBinding $bindingPath } '*No local network 
     Assert-CampusError { Assert-CampusNetwork ([pscustomobject]@{ AdapterId = $otherAdapterId }) $testBinding } '*does not match the saved campus adapter*'
     Assert-CampusError { Invoke-CampusAuth -Settings $settings -Campus $adapter -Binding $testBinding -Action login -Credential $sampleCredential } '*does not match the saved campus profile*'
     Assert-True ($state.Calls -eq 1) 'Credentials could have been sent after the network changed during portal setup.'
+}
+
+& {
+    $adapter = [pscustomobject]@{ IPAddress = '192.0.2.10'; AdapterId = $testBinding.AdapterId }
+    $scenario = @{ Calls = 0 }
+    function Get-CampusNetworkProfile { return $testBinding }
+    function Get-CampusInterface { return [pscustomobject]@{ IPAddress = '192.0.2.11'; AdapterId = $adapter.AdapterId } }
+    function Invoke-CampusHttp($Uri, $SourceIp, $Cookies, $Referer) {
+        $scenario.Calls++
+        return [pscustomobject]@{ Status = 200; Body = 'dr1003({"code":1,"data":{"login_method":1,"page_index":"p","program_index":"s"}})' }
+    }
+    foreach ($operationName in 'login','logout') {
+        $scenario.Calls = 0
+        Assert-CampusError { Invoke-CampusAuth $v4Settings $adapter $testBinding $operationName $sampleCredential } '*changed during*'
+        Assert-True ($scenario.Calls -eq 2) 'The operation continued after an address change during configuration.'
+    }
+}
+
+& {
+    $cases = @{
+        Exact = @{ Status = 200; Body = 'Microsoft Connect Test' }
+        Other = @{ Status = 200; Body = 'Microsoft NCSI' }
+        Html = @{ Status = 200; Body = '<html>Dr.COMWebLoginID_0.htm</html>' }
+        Wrong = @{ Status = 200; Body = 'Unexpected page' }
+        Redirect = @{ Status = 302; Body = 'Microsoft Connect Test'; Location = 'http://192.0.2.5/' }
+        Unrelated = @{ Status = 302; Body = ''; Location = 'https://example.org/' }
+        Timeout = $null
+    }
+    function Invoke-CampusHttp($Uri, $SourceIp, $TimeoutMs) {
+        $kind = if ($Uri -like '*connecttest.txt') { $first } else { $second }
+        if ($kind -eq 'Timeout') { throw 'Synthetic timeout' }
+        return $cases[$kind]
+    }
+    foreach ($first in $cases.Keys) {
+        foreach ($second in $cases.Keys) {
+            $expected = 'Unknown'
+            if ($first -in 'Redirect','Html' -or $second -in 'Redirect','Html') { $expected = 'Captive' }
+            if ($first -eq 'Exact' -or $second -eq 'Other') { $expected = 'Online' }
+            Assert-True ((Get-CampusConnectivity '192.0.2.10' '192.0.2.5') -eq $expected) "Wrong probe result: $first / $second"
+        }
+    }
 }
 
 Add-Type -Path (Join-Path $root 'SourceAddressBinding.cs')

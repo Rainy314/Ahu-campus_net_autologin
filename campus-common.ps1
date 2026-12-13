@@ -71,6 +71,10 @@ function Get-CampusConfiguration([string]$Path = (Join-Path $PSScriptRoot 'campu
     if ($authProtocol -notin @('Legacy', 'EPortalV4')) {
         Stop-CampusOperation 'AuthProtocol must be Legacy or EPortalV4.'
     }
+    $helpUrl = $null
+    if ($settings.SelfServiceUrl -and [uri]::TryCreate([string]$settings.SelfServiceUrl, 'Absolute', [ref]$helpUrl)) {
+        if ($helpUrl.Scheme -notin 'http','https' -or $helpUrl.UserInfo) { $helpUrl = $null }
+    }
     if ([string]$settings.CampusCidr -notmatch '^(?<address>[^/]+)/(?<prefix>[1-9]|[12][0-9]|3[0-2])$') {
         Stop-CampusOperation 'Set CampusCidr to the actual campus IPv4 network, with a prefix from 1 to 32.'
     }
@@ -89,29 +93,33 @@ function Get-CampusConfiguration([string]$Path = (Join-Path $PSScriptRoot 'campu
         AccessControllerIp = [string]$settings.AccessControllerIp
         AuthPort = [int]$settings.AuthPort
         AuthProtocol = $authProtocol
+        SelfServiceUrl = $helpUrl.AbsoluteUri
         NetworkStart = $networkStart
         NetworkEnd = $networkStart + $blockSize - 1
     }
 }
 
 function Get-CampusInterface($Settings) {
-    $candidates = @(foreach ($adapter in @(Get-NetAdapter -Physical -ErrorAction Stop | Where-Object Status -eq 'Up')) {
-        $addresses = @(Get-NetIPAddress -InterfaceIndex $adapter.InterfaceIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue |
-            Where-Object AddressState -eq 'Preferred')
-        if ($addresses.Count -eq 0) { continue }
-        $route = @(Find-NetRoute -RemoteIPAddress $Settings.PortalIp -InterfaceIndex $adapter.InterfaceIndex -ErrorAction SilentlyContinue)
-        foreach ($address in $addresses) {
+    # MSFT_NetRoute.Find returns the selected source and its state in one lookup.
+    $namespace = 'root/StandardCimv2'
+    $adapters = Get-CimInstance -Namespace $namespace -ClassName MSFT_NetAdapter -ErrorAction Stop -Filter (
+        'HardwareInterface=TRUE AND Virtual=FALSE AND InterfaceOperationalStatus=1')
+    $candidates = @(foreach ($adapter in $adapters) {
+        $routeArgs = @{ RemoteIPAddress = $Settings.PortalIp; InterfaceIndex = [uint32]$adapter.InterfaceIndex }
+        $route = Invoke-CimMethod -Namespace $namespace -ClassName MSFT_NetRoute -MethodName Find -Arguments $routeArgs -ErrorAction SilentlyContinue
+        if ($route.ReturnValue -ne 0) { continue }
+        foreach ($address in $route.CmdletOutput) {
+            # AF_INET = 2, IpDadStatePreferred = 4.
+            if ($address.InterfaceIndex -ne $adapter.InterfaceIndex -or $address.AddressFamily -ne 2 -or
+                $address.AddressState -ne 4 -or $address.SkipAsSource -ne $false) { continue }
             $ipv4 = ConvertTo-CampusIPv4 $address.IPAddress
             if (-not $ipv4) { continue }
             $number = ConvertTo-CampusIPv4Number $ipv4
             if ($number -lt $Settings.NetworkStart -or $number -gt $Settings.NetworkEnd) { continue }
-            if ($route | Where-Object IPAddress -eq $address.IPAddress) {
-                [pscustomobject]@{
-                    IPAddress = $address.IPAddress
-                    AdapterId = [guid]$adapter.InterfaceGuid
-                    AdapterName = $adapter.Name
-                }
-                break
+            [pscustomobject]@{
+                IPAddress = $address.IPAddress
+                AdapterId = [guid]$adapter.InterfaceGuid
+                AdapterName = $adapter.Name
             }
         }
     })
@@ -172,7 +180,8 @@ function Invoke-CampusHttp {
         [uri]$Uri,
         [string]$SourceIp,
         [System.Net.CookieContainer]$Cookies,
-        [string]$Referer
+        [string]$Referer,
+        [int]$TimeoutMs = 10000
     )
     $request = $null
     $response = $null
@@ -187,14 +196,18 @@ function Invoke-CampusHttp {
         $request.ConnectionGroupName = "CampusNet-$SourceIp"
         $request.KeepAlive = $false
         $request.AllowAutoRedirect = $false
-        $request.Timeout = 10000
-        $request.ReadWriteTimeout = 10000
+        $request.Timeout = $TimeoutMs
+        $request.ReadWriteTimeout = $TimeoutMs
         $request.UserAgent = 'Mozilla/5.0'
         if ($Cookies) { $request.CookieContainer = $Cookies }
         if ($Referer) { $request.Referer = $Referer }
         $response = $request.GetResponse()
         $reader = New-Object System.IO.StreamReader($response.GetResponseStream())
-        return [pscustomobject]@{ Status = [int]$response.StatusCode; Body = $reader.ReadToEnd() }
+        return [pscustomobject]@{
+            Status = [int]$response.StatusCode
+            Body = $reader.ReadToEnd()
+            Location = $response.Headers['Location']
+        }
     } catch {
         # Exception messages may include the request URL and the portal credentials.
         $cause = $_.Exception.GetBaseException()
@@ -209,17 +222,22 @@ function Invoke-CampusHttp {
     }
 }
 
-function Test-CampusInternet([string]$SourceIp) {
+function Get-CampusConnectivity([string]$SourceIp, [string]$PortalIp) {
+    $state = 'Unknown'
     foreach ($probe in @(
         @{ Uri = 'http://www.msftconnecttest.com/connecttest.txt'; Body = 'Microsoft Connect Test' },
         @{ Uri = 'http://www.msftncsi.com/ncsi.txt'; Body = 'Microsoft NCSI' }
     )) {
         try {
-            $result = Invoke-CampusHttp -Uri $probe.Uri -SourceIp $SourceIp
-            if ($result.Status -eq 200 -and $result.Body.Trim() -ceq $probe.Body) { return $true }
+            $result = Invoke-CampusHttp -Uri $probe.Uri -SourceIp $SourceIp -TimeoutMs 2500
+            if ($result.Status -eq 200 -and $result.Body.Trim() -ceq $probe.Body) { return 'Online' }
+            $redirect = $null
+            if (($result.Status -in 301, 302, 303, 307, 308 -and $PortalIp -and
+                [uri]::TryCreate($result.Location, 'Absolute', [ref]$redirect) -and $redirect.Host -eq $PortalIp) -or
+                ($result.Status -eq 200 -and $result.Body -match 'Dr[.]COMWebLoginID_|/eportal/')) { $state = 'Captive' }
         } catch { }
     }
-    return $false
+    return $state
 }
 
 function ConvertFrom-CampusResponse([string]$Body, [string]$ResultField = 'result') {
@@ -364,6 +382,14 @@ function Get-CampusV4Page($Settings, [string]$SourceIp, [System.Net.CookieContai
     return $page
 }
 
+function Assert-CampusConnection($Settings, $Campus, $Binding) {
+    $current = Get-CampusInterface $Settings
+    if ($current.IPAddress -ne $Campus.IPAddress) {
+        Stop-CampusOperation 'The campus source IPv4 address changed during the operation.'
+    }
+    Assert-CampusNetwork $current $Binding
+}
+
 function Invoke-CampusAuth {
     param($Settings, $Campus, $Binding, [ValidateSet('login', 'logout')][string]$Action, [pscredential]$Credential)
     Assert-CampusNetwork $Campus $Binding
@@ -375,17 +401,13 @@ function Invoke-CampusAuth {
     if ($Settings.AuthProtocol -eq 'EPortalV4') {
         $page = Get-CampusV4Page $Settings $Campus.IPAddress $cookies $portalHome
     }
-    $current = Get-CampusInterface $Settings
-    if ($current.IPAddress -ne $Campus.IPAddress) {
-        Stop-CampusOperation 'The campus source IPv4 address changed during portal setup.'
-    }
-    Assert-CampusNetwork $current $Binding
+    Assert-CampusConnection $Settings $Campus $Binding
     if ($Settings.AuthProtocol -eq 'EPortalV4') {
-        $url = New-CampusV4AuthUrl -Settings $Settings -Action $Action -SourceIp $current.IPAddress -Page $page -Credential $Credential
+        $url = New-CampusV4AuthUrl -Settings $Settings -Action $Action -SourceIp $Campus.IPAddress -Page $page -Credential $Credential
     } else {
-        $url = New-CampusAuthUrl -Settings $Settings -Action $Action -SourceIp $current.IPAddress -Credential $Credential
+        $url = New-CampusAuthUrl -Settings $Settings -Action $Action -SourceIp $Campus.IPAddress -Credential $Credential
     }
-    $response = Invoke-CampusHttp -Uri $url -SourceIp $current.IPAddress -Cookies $cookies -Referer $portalHome
+    $response = Invoke-CampusHttp -Uri $url -SourceIp $Campus.IPAddress -Cookies $cookies -Referer $portalHome
     if ($response.Status -ne 200) { Stop-CampusOperation 'The portal authentication request did not return HTTP 200.' }
     return ConvertFrom-CampusResponse $response.Body
 }
@@ -411,40 +433,46 @@ function Invoke-CampusLogin([int]$MaxAttempts, [int]$RetrySeconds, [switch]$Forc
         return 1
     }
     $credential = $null
+    $acceptedIp = $null
+    $alreadyOnline = $false
     for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
         try {
             $campus = Get-CampusInterface $settings
             Assert-CampusNetwork $campus $binding
-            if (-not $ForceLogin -and $settings.AuthProtocol -eq 'Legacy' -and (Test-CampusInternet $campus.IPAddress)) {
-                Write-CampusLog '[OK] Internet is already available from the campus address.'
-                return 0
+            $ip = $campus.IPAddress
+            $legacy = $settings.AuthProtocol -eq 'Legacy'
+            $online = $legacy -and -not $ForceLogin -and (Get-CampusConnectivity $ip $settings.PortalIp) -eq 'Online'
+            if (-not $online -and $ip -ne $acceptedIp) {
+                if (-not $credential) { $credential = Get-CampusCredential }
+                $result = Invoke-CampusAuth -Settings $settings -Campus $campus -Binding $binding -Action login -Credential $credential
+                $alreadyOnline = -not $legacy -and [string]$result.ret_code -eq '2' -and
+                    [string]$result.msg -match '^\u7ec8\u7aefIP\u5df2\u5728\u7ebf[\uFF01!\u3002]?$'
+                if ([string]$result.result -in @('1', 'ok') -or $alreadyOnline) {
+                    $acceptedIp = $ip
+                } elseif ($legacy -and (Get-CampusConnectivity $ip $settings.PortalIp) -eq 'Online') {
+                    $online = $true
+                } else {
+                    Write-CampusLog '[FAIL] The campus portal rejected login.'
+                    return 1
+                }
             }
-            if (-not $credential) { $credential = Get-CampusCredential }
-            $result = Invoke-CampusAuth -Settings $settings -Campus $campus -Binding $binding -Action login -Credential $credential
-            $accepted = [string]$result.result -in @('1', 'ok')
-            # ePortal reports "terminal IP is already online" separately from a successful new login.
-            $alreadyOnline = $settings.AuthProtocol -eq 'EPortalV4' -and [string]$result.ret_code -eq '2' -and
-                [string]$result.msg -match '^\u7ec8\u7aefIP\u5df2\u5728\u7ebf[\uFF01!\u3002]?$'
-            if ($alreadyOnline) { $accepted = $true }
-            if (-not $accepted -and $settings.AuthProtocol -eq 'EPortalV4') {
-                Write-CampusLog '[FAIL] The campus portal rejected login.'
-                return 1
+            if (-not $online) {
+                $state = Get-CampusConnectivity $ip $settings.PortalIp
+                if ($state -eq 'Captive') { $acceptedIp = $null }
+                $online = $state -eq 'Online'
             }
-            Start-Sleep -Seconds 2
-            if (Test-CampusInternet $campus.IPAddress) {
+            Assert-CampusConnection $settings $campus $binding
+            if ($online) {
                 if ($alreadyOnline) {
-                    Write-CampusLog '[OK] The portal reports that this campus address is already online. Internet access verified.'
+                    Write-CampusLog '[OK] The portal reports an existing session. Internet access verified.'
                 } else {
                     Write-CampusLog '[OK] Internet access from the campus address verified.'
                 }
                 return 0
             }
-            if (-not $accepted) {
-                Write-CampusLog '[FAIL] The portal rejected login and the campus Internet probe failed.'
-                return 1
-            }
-            Stop-CampusOperation 'The portal accepted login, but the campus Internet probe failed.'
+            Write-CampusLog "[WARN] Login attempt $attempt/$MaxAttempts returned connectivity state $state."
         } catch {
+            $acceptedIp = $null
             Write-CampusLog "[WARN] Login attempt $attempt/$MaxAttempts failed: $(Get-CampusFailureReason $_)"
         }
         if ($attempt -lt $MaxAttempts) { Start-Sleep -Seconds $RetrySeconds }
@@ -454,18 +482,28 @@ function Invoke-CampusLogin([int]$MaxAttempts, [int]$RetrySeconds, [switch]$Forc
 }
 
 function Invoke-CampusLogout {
+    $script:LogoutHelp = $null
     try {
         $settings = Get-CampusConfiguration
         $binding = Get-CampusNetworkBinding
         $campus = Get-CampusInterface $settings
         $result = Invoke-CampusAuth -Settings $settings -Campus $campus -Binding $binding -Action logout
-        if ([string]$result.result -notin @('1', 'ok')) { Stop-CampusOperation 'The portal rejected logout.' }
-        Start-Sleep -Seconds 2
-        if ($settings.AuthProtocol -eq 'Legacy' -and (Test-CampusInternet $campus.IPAddress)) {
-            Stop-CampusOperation 'The campus Internet probe still succeeds after logout.'
+        if ([string]$result.result -notin @('1', 'ok')) {
+            $script:LogoutHelp = $settings.SelfServiceUrl
+            Stop-CampusOperation 'The portal rejected logout. The campus session may still be active.'
         }
-        Write-CampusLog '[OK] The portal confirmed logout.'
-        return 0
+        foreach ($delay in 0, 400, 1200) {
+            if ($delay) { Start-Sleep -Milliseconds $delay }
+            $state = Get-CampusConnectivity $campus.IPAddress $settings.PortalIp
+            Assert-CampusConnection $settings $campus $binding
+            if ($state -eq 'Captive') {
+                Write-CampusLog '[OK] The portal confirmed logout and the campus connection requires login.'
+                return 0
+            }
+            if ($state -eq 'Unknown') { break }
+        }
+        if ($state -eq 'Online') { Stop-CampusOperation 'The campus connection still has Internet access after logout.' }
+        Stop-CampusOperation 'Logout was accepted, but connectivity could not be verified.'
     } catch {
         Write-CampusLog "[FAIL] Logout could not be verified: $(Get-CampusFailureReason $_)"
         return 1

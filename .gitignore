@@ -1,6 +1,7 @@
 /campus.config.json
 /campus.network.json
 /credentials.xml
+/.last-logout
 /.credentials-*.tmp
 *.log
 *.log.*
