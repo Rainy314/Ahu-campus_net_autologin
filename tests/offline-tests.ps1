@@ -316,6 +316,84 @@ Assert-CampusError { Get-CampusNetworkBinding $bindingPath } '*No local network 
     }
 }
 
+& {
+    $ip = '192.0.2.10'
+    $mac = 'AABBCCDDEEFF'
+    $row = @{ip=$ip;mac='aa:bb:cc:dd:ee:ff';sessionId='test+1'}
+    $other = @{ip='192.0.2.11';mac='AA-BB-CC-DD-EE-00';sessionId='test2'}
+    foreach ($address in $ip,$other.ip) {
+        foreach ($device in $row.mac,$other.mac,'','000000000000') {
+            foreach ($key in $row.sessionId,$other.sessionId,' ',$null) {
+                $candidate = @{ip=$address;mac=$device;sessionId=$key}
+                foreach ($extra in $other,$row) {
+                    $rows = @($candidate,$extra)
+                    $ok = ($address -eq $ip -and $device -eq $row.mac -and $key -eq $row.sessionId -and $extra -eq $other) -or
+                        ($address -ne $ip -and $extra -eq $row -and $key -ne $row.sessionId)
+                    if ($ok) {
+                        Assert-True ((Get-CampusSessionId $rows $ip $mac) -ceq $row.sessionId) 'Selected the wrong device.'
+                    } else {
+                        Assert-CampusError { Get-CampusSessionId $rows $ip $mac } 'Self-service*'
+                    }
+                }
+            }
+        }
+    }
+    $config = @{AuthProtocol='EPortalV4';SelfServiceLogout=$true;SelfServiceUrl='http://172.16.0.5:8080/Self'}
+    $adapter = @{IPAddress=$ip;AdapterId=$testBinding.AdapterId}
+    $scenario = @{}
+    function Get-CampusMac { return $mac }
+    function Get-CampusCredential { $scenario.Reads++; return [pscredential]::new('sample@carrier',$sampleCredential.Password) }
+    function Assert-CampusConnection { if ($scenario.Changed) { Stop-CampusOperation 'Network changed' } }
+    function Write-CampusLog($Message) {}
+    function Invoke-CampusHttp($Uri,$SourceIp,$Cookies,$Referer,$Form) {
+        Assert-True ($SourceIp -eq $ip -and $Uri.StartsWith($config.SelfServiceUrl + '/')) 'Unexpected self-service destination.'
+        $response = @{Status=200;Body=''}
+        switch (([uri]$Uri).AbsolutePath) {
+            '/Self/login/' {
+                $response.Body = 'class="form-group hide" id="randomDiv" var md5 = true; name="checkcode" value="100"'
+                if ($case -eq 'captcha') { $response.Body = $response.Body.Replace(' hide','') }
+            }
+            '/Self/login/randomCode' {}
+            '/Self/login/verify' {
+                Assert-True ($Form.account -ceq 'sample' -and $Form.password -cmatch '^[0-9a-f]{32}$') 'Unexpected login form.'
+                $response.Status=302
+                $response.Location='/Self/dashboard'
+                if ($case -eq 'redirect') { $response.Location='http://example.org/Self/dashboard' }
+            }
+            '/Self/dashboard' {
+                $response.Body='{"userName":"sample"}'
+                if ($case -eq 'account') { $response.Body='{"userName":"other"}' }
+            }
+            '/Self/dashboard/refreshaccount' {}
+            '/Self/dashboard/getOnlineList' {
+                $response.Body=ConvertTo-Json -InputObject @($row,$other)
+                if ($case -eq 'empty') { $response.Body='[]' }
+                if ($case -eq 'changed') { $scenario.Changed=$true }
+            }
+            '/Self/dashboard/tooffline' {
+                $scenario.Actions++
+                Assert-True ($Uri.EndsWith('?sessionid=test%2B1')) 'Session ID was not escaped.'
+                $response.Body='{"success":true}'
+                if ($case -eq 'false') { $response.Body='{"success":"false"}' }
+            }
+            '/Self/login/logout' { $scenario.Closed++ }
+            default { throw 'Unexpected request' }
+        }
+        return $response
+    }
+    foreach ($case in 'captcha','redirect','account','empty','changed','false','ok') {
+        $scenario = @{Reads=0;Actions=0;Closed=0}
+        if ($case -eq 'ok') { Invoke-CampusSelfLogout $config $adapter $testBinding }
+        else {
+            $expected = if ($case -eq 'changed') { 'Network changed' } else { '*service*' }
+            Assert-CampusError { Invoke-CampusSelfLogout $config $adapter $testBinding } $expected
+        }
+        Assert-True ($scenario.Actions -eq [int]($case -in 'false','ok')) "Wrong action count for $case"
+        Assert-True ($scenario.Reads -eq [int]($case -ne 'captcha')) "Unexpected credential read for $case"
+        Assert-True ($scenario.Closed -eq [int]($case -notin 'changed','captcha')) "Unexpected sign-out for $case"
+    }
+}
+
 Add-Type -Path (Join-Path $root 'SourceAddressBinding.cs')
 $binder = [CampusNet.SourceAddressBinding]::Create([ipaddress]'127.0.0.1')
 $local = $binder.Invoke($null, [System.Net.IPEndPoint]::new([ipaddress]'127.0.0.1', 80), 0)
@@ -328,7 +406,7 @@ if (-not $SkipLoopback) {
         $listener.Start()
         try {
             $listener.LocalEndpoint.Port
-            foreach ($index in 1..3) {
+            foreach ($index in 1..4) {
                 $client = $listener.AcceptTcpClient()
                 try {
                     $client.ReceiveTimeout = 5000
@@ -349,6 +427,12 @@ if (-not $SkipLoopback) {
                             '^GET /seed ' { $extra = "Set-Cookie: session=test-value; Path=/`r`n" }
                             '^GET /cookie ' { if ($headers.Cookie -ne 'session=test-value') { throw 'Missing session cookie.' } }
                             '^GET /redirect ' { $status = '302 Found'; $extra = "Location: /target`r`n" }
+                            '^POST /form ' {
+                                if ($headers['Content-Type'] -ne 'application/x-www-form-urlencoded') { throw 'Unexpected form type.' }
+                                $buffer = New-Object char[] ([int]$headers['Content-Length'])
+                                $null = $reader.ReadBlock($buffer,0,$buffer.Length)
+                                if (($buffer -join '') -cne 'field=one%2Btwo%20%26%3D') { throw 'Unexpected form body.' }
+                            }
                             default { throw 'Unexpected loopback request.' }
                         }
                         $response = "HTTP/1.1 $status`r`n${extra}Content-Length: $($body.Length)`r`nConnection: close`r`n`r`n$body"
@@ -375,6 +459,8 @@ if (-not $SkipLoopback) {
         Assert-True ($reply.Status -eq 200) 'Cookie was not returned to the synthetic server.'
         $reply = Invoke-CampusHttp -Uri "$origin/redirect" -SourceIp '127.0.0.1' -Cookies $cookies
         Assert-True ($reply.Status -eq 302) 'HTTP redirects must not be followed.'
+        $reply = Invoke-CampusHttp -Uri "$origin/form" -SourceIp '127.0.0.1' -Form @{field='one+two &='}
+        Assert-True ($reply.Status -eq 200) 'Form POST failed.'
         $null = Wait-Job -Job $server -Timeout 5
         $null = Receive-Job -Job $server -ErrorAction Stop
         Assert-True ($server.State -eq 'Completed') 'Synthetic HTTP server did not complete.'

@@ -94,6 +94,7 @@ function Get-CampusConfiguration([string]$Path = (Join-Path $PSScriptRoot 'campu
         AuthPort = [int]$settings.AuthPort
         AuthProtocol = $authProtocol
         SelfServiceUrl = $helpUrl.AbsoluteUri
+        SelfServiceLogout = $settings.SelfServiceLogout -is [bool] -and $settings.SelfServiceLogout
         NetworkStart = $networkStart
         NetworkEnd = $networkStart + $blockSize - 1
     }
@@ -181,7 +182,8 @@ function Invoke-CampusHttp {
         [string]$SourceIp,
         [System.Net.CookieContainer]$Cookies,
         [string]$Referer,
-        [int]$TimeoutMs = 10000
+        [int]$TimeoutMs = 10000,
+        [System.Collections.IDictionary]$Form
     )
     $request = $null
     $response = $null
@@ -201,6 +203,14 @@ function Invoke-CampusHttp {
         $request.UserAgent = 'Mozilla/5.0'
         if ($Cookies) { $request.CookieContainer = $Cookies }
         if ($Referer) { $request.Referer = $Referer }
+        if ($null -ne $Form) {
+            $bytes = [Text.Encoding]::UTF8.GetBytes((ConvertTo-CampusQuery $Form))
+            $request.Method = 'POST'
+            $request.ContentType = 'application/x-www-form-urlencoded'
+            $request.ContentLength = $bytes.Length
+            $stream = $request.GetRequestStream()
+            try { $stream.Write($bytes, 0, $bytes.Length) } finally { $stream.Dispose() }
+        }
         $response = $request.GetResponse()
         $reader = New-Object System.IO.StreamReader($response.GetResponseStream())
         return [pscustomobject]@{
@@ -481,8 +491,81 @@ function Invoke-CampusLogin([int]$MaxAttempts, [int]$RetrySeconds, [switch]$Forc
     return 1
 }
 
+function Get-CampusSessionId($Rows, [string]$Ip, [string]$Mac) {
+    $local = @($Rows | Where-Object { $_.ip -is [string] -and $_.ip -ceq $Ip })
+    if ($local.Count -ne 1) {
+        $script:NoUniqueSession = $true
+        Stop-CampusOperation 'Self-service has no unique session for this campus IPv4. No device was disconnected.'
+    }
+    $id = $local[0].sessionId
+    $reported = ([string]$local[0].mac) -replace '[:-]', ''
+    if ($Mac -notmatch '^[0-9A-F]{12}$' -or $Mac -eq '000000000000' -or $reported -ne $Mac -or
+        $id -isnot [string] -or [string]::IsNullOrWhiteSpace($id) -or
+        @($Rows | Where-Object { $_.sessionId -eq $id }).Count -ne 1) {
+        Stop-CampusOperation 'Self-service device or session identity could not be verified.'
+    }
+    return $id
+}
+
+function Get-CampusMac([guid]$AdapterId) {
+    $nic = [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces() | Where-Object { [guid]$_.Id -eq $AdapterId }
+    return $nic.GetPhysicalAddress().ToString()
+}
+
+function Invoke-CampusSelfLogout($Settings, $Campus, $Binding) {
+    $base = $Settings.SelfServiceUrl
+    if ($Settings.AuthProtocol -ne 'EPortalV4' -or -not $Settings.SelfServiceLogout -or
+        $base -cnotmatch '^http://172\.(?:1[6-9]|2[0-9]|3[01])\.\d+\.\d+:8080/Self$') {
+        Stop-CampusOperation 'Unsupported self-service configuration.'
+    }
+    $jar = New-Object Net.CookieContainer
+    function Request-SelfPage([string]$Path, $Form) {
+        Assert-CampusConnection $Settings $Campus $Binding
+        $reply = Invoke-CampusHttp -Uri ($base + $Path) -SourceIp $Campus.IPAddress -Cookies $jar -Referer "$base/login/" -Form $Form
+        if ($null -eq $Form -and $reply.Status -ne 200 -and $Path -ne '/login/logout') {
+            Stop-CampusOperation 'Unexpected self-service response. Check the official dashboard.'
+        }
+        return $reply
+    }
+    $login = Request-SelfPage '/login/?302=LI'
+    if ($login.Body -notmatch 'class="form-group hide"\s+id="randomDiv"' -or
+        $login.Body -notmatch 'var md5 = true;' -or $login.Body -notmatch 'name="checkcode"\s+value="([0-9]+)"') {
+        Stop-CampusOperation 'Self-service requires manual sign-in or has changed its login form.'
+    }
+    $check = $Matches[1]
+    $null = Request-SelfPage ('/login/randomCode?t=' + (Get-Random))
+    $cred = Get-CampusCredential
+    $account = ($cred.UserName -split '@', 2)[0]
+    if ($account -notmatch '^[A-Za-z0-9_-]+$') { Stop-CampusOperation 'Unsupported self-service account format.' }
+    $hash = [Security.Cryptography.MD5]::Create()
+    try {
+        $digest = [BitConverter]::ToString($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes($cred.GetNetworkCredential().Password))).Replace('-', '').ToLowerInvariant()
+    } finally { $hash.Dispose() }
+    $verify = Request-SelfPage '/login/verify' ([ordered]@{foo='';bar='';checkcode=$check;account=$account;password=$digest;code=''})
+    try {
+        if ($verify.Status -notin 302,303 -or [uri]::new([uri]"$base/login/verify", $verify.Location).AbsoluteUri -cne "$base/dashboard") {
+            Stop-CampusOperation 'Self-service sign-in was not confirmed. Check the official dashboard.'
+        }
+        $dashboard = Request-SelfPage '/dashboard'
+        if ($dashboard.Body -cnotmatch ('"userName"\s*:\s*"' + [regex]::Escape($account) + '"')) {
+            Stop-CampusOperation 'Self-service did not confirm the expected account.'
+        }
+        $null = Request-SelfPage ('/dashboard/refreshaccount?t=' + (Get-Random))
+        $online = Request-SelfPage ('/dashboard/getOnlineList?_=' + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())
+        if ($online.Body -notmatch '^\s*\[') { Stop-CampusOperation 'Invalid self-service session list.' }
+        $rows = ConvertFrom-Json -InputObject $online.Body -ErrorAction Stop
+        $id = Get-CampusSessionId $rows $Campus.IPAddress (Get-CampusMac $Campus.AdapterId)
+        $offline = Request-SelfPage ('/dashboard/tooffline?sessionid=' + [uri]::EscapeDataString($id))
+        $result = ConvertFrom-CampusResponse $offline.Body 'success'
+        if ($result.success -isnot [bool] -or -not $result.success) { Stop-CampusOperation 'Self-service rejected logout.' }
+    } finally {
+        try { $null = Request-SelfPage '/login/logout' } catch { Write-CampusLog '[WARN] Self-service sign-out not confirmed.' }
+    }
+}
+
 function Invoke-CampusLogout {
     $script:LogoutHelp = $null
+    $script:NoUniqueSession = $false
     try {
         $settings = Get-CampusConfiguration
         $binding = Get-CampusNetworkBinding
@@ -490,14 +573,18 @@ function Invoke-CampusLogout {
         $result = Invoke-CampusAuth -Settings $settings -Campus $campus -Binding $binding -Action logout
         if ([string]$result.result -notin @('1', 'ok')) {
             $script:LogoutHelp = $settings.SelfServiceUrl
-            Stop-CampusOperation 'The portal rejected logout. The campus session may still be active.'
+            if (-not $settings.SelfServiceLogout) {
+                Stop-CampusOperation 'The portal rejected logout. The campus session may still be active.'
+            }
+            Invoke-CampusSelfLogout $settings $campus $binding
+            $script:LogoutHelp = $null
         }
         foreach ($delay in 0, 400, 1200) {
             if ($delay) { Start-Sleep -Milliseconds $delay }
             $state = Get-CampusConnectivity $campus.IPAddress $settings.PortalIp
             Assert-CampusConnection $settings $campus $binding
             if ($state -eq 'Captive') {
-                Write-CampusLog '[OK] The portal confirmed logout and the campus connection requires login.'
+                Write-CampusLog '[OK] Logout confirmed and the campus connection requires login.'
                 return 0
             }
             if ($state -eq 'Unknown') { break }
